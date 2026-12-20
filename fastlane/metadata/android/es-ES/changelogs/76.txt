@@ -1,0 +1,9 @@
+• Interfaz reconstruida con Jetpack Compose moderno
+• Soporte para varias cuentas de Google
+• Reseñas en los detalles de la app
+• Bloqueo opcional con biometría o credenciales del dispositivo
+• Instalación en un clic para favoritos y compra de apps de pago
+• Notificaciones rediseñadas con resúmenes y ajustes
+• Pantalla de actualizaciones renovada; incluye autoactualizaciones
+• Descargas/instalaciones más fiables y soporte para instalador microG
+• Corrección de errores y traducciones

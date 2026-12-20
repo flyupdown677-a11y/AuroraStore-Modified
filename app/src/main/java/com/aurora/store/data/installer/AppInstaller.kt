@@ -1,0 +1,399 @@
+/*
+ * SPDX-FileCopyrightText: 2021 Aurora OSS
+ * SPDX-FileCopyrightText: 2023 grrfe <grrfe@420blaze.it>
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+package com.aurora.store.data.installer
+
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.util.Log
+import androidx.core.content.ContextCompat
+import androidx.core.content.pm.PackageInfoCompat
+import com.aurora.Constants.PACKAGE_NAME_GMS
+import com.aurora.extensions.TAG
+import com.aurora.extensions.getUpdateOwnerPackageNameCompat
+import com.aurora.extensions.isOAndAbove
+import com.aurora.extensions.isPAndAbove
+import com.aurora.extensions.isSAndAbove
+import com.aurora.extensions.toast
+import com.aurora.store.BuildConfig
+import com.aurora.store.R
+import com.aurora.store.data.installer.base.IInstaller
+import com.aurora.store.data.model.Installer
+import com.aurora.store.data.model.InstallerInfo
+import com.aurora.store.util.PackageUtil
+import com.aurora.store.util.PackageUtil.hasMicroGCompanion
+import com.aurora.store.util.Preferences
+import com.aurora.store.util.Preferences.PREFERENCE_DHIZUKU_ATTRIBUTED_INSTALLS
+import com.aurora.store.util.Preferences.PREFERENCE_INSTALLER_ID
+import com.aurora.store.util.Preferences.PREFERENCE_PLAY_ATTRIBUTED_INSTALLS
+import com.topjohnwu.superuser.Shell
+import dagger.hilt.android.qualifiers.ApplicationContext
+import javax.inject.Inject
+import javax.inject.Singleton
+import rikka.shizuku.Shizuku
+import rikka.shizuku.ShizukuProvider
+import rikka.sui.Sui
+
+@Singleton
+class AppInstaller @Inject constructor(
+    @ApplicationContext private val context: Context,
+    private val sessionInstaller: SessionInstaller,
+    private val nativeInstaller: NativeInstaller,
+    private val rootInstaller: RootInstaller,
+    private val serviceInstaller: ServiceInstaller,
+    private val amInstaller: AMInstaller,
+    private val shizukuInstaller: ShizukuInstaller,
+    private val microGInstaller: MicroGInstaller,
+    private val dhizukuInstaller: DhizukuInstaller
+) {
+
+    companion object {
+        const val ACTION_INSTALL_STATUS =
+            "com.aurora.store.data.installer.AppInstaller.INSTALL_STATUS"
+
+        const val EXTRA_PACKAGE_NAME =
+            "com.aurora.store.data.installer.AppInstaller.EXTRA_PACKAGE_NAME"
+        const val EXTRA_VERSION_CODE =
+            "com.aurora.store.data.installer.AppInstaller.EXTRA_VERSION_CODE"
+        const val EXTRA_DISPLAY_NAME =
+            "com.aurora.store.data.installer.AppInstaller.EXTRA_DISPLAY_NAME"
+        const val EXTRA_DHIZUKU_INSTALL =
+            "com.aurora.store.data.installer.AppInstaller.EXTRA_DHIZUKU_INSTALL"
+        const val EXTRA_MAIN_PACKAGE_NAME =
+            "com.aurora.store.data.installer.AppInstaller.EXTRA_MAIN_PACKAGE_NAME"
+
+        fun getCurrentInstaller(context: Context): Installer =
+            Installer.entries[Preferences.getInteger(context, PREFERENCE_INSTALLER_ID)]
+
+        fun getInstallerInfo(installer: Installer): InstallerInfo = when (installer) {
+            Installer.SESSION -> SessionInstaller.installerInfo
+            Installer.NATIVE -> NativeInstaller.installerInfo
+            Installer.ROOT -> RootInstaller.installerInfo
+            Installer.SERVICE -> ServiceInstaller.installerInfo
+            Installer.AM -> AMInstaller.installerInfo
+            Installer.SHIZUKU -> ShizukuInstaller.installerInfo
+            Installer.MICROG -> MicroGInstaller.installerInfo
+            Installer.DHIZUKU -> DhizukuInstaller.installerInfo
+        }
+
+        /**
+         * @param rootAccess Defaults to [hasRootAccess], which blocks until the root manager
+         * answers its prompt; never evaluate it on the main thread.
+         */
+        fun getAvailableInstallersInfo(
+            context: Context,
+            rootAccess: Boolean = hasRootAccess()
+        ): List<InstallerInfo> = listOfNotNull(
+            SessionInstaller.installerInfo,
+            NativeInstaller.installerInfo,
+            if (rootAccess) RootInstaller.installerInfo else null,
+            if (hasAuroraService(context)) ServiceInstaller.installerInfo else null,
+            if (hasAppManager(context)) AMInstaller.installerInfo else null,
+            if (hasShizukuOrSui(context)) {
+                // Name whichever fork is serving it, rather than crediting them all to Shizuku
+                ShizukuInstaller.installerInfo.copy(
+                    provider = ShizukuInstaller.getProviderPackage(context)
+                        ?.let { PackageUtil.getPackageLabel(context, it) }
+                )
+            } else {
+                null
+            },
+            if (hasMicroGCompanion(context)) MicroGInstaller.installerInfo else null,
+            getDhizukuInstallerInfo(context)
+        )
+
+        // Listed even when inactive or outdated; selecting it then explains what is missing
+        private fun getDhizukuInstallerInfo(context: Context): InstallerInfo? {
+            if (!isOAndAbove) return null
+
+            val providerPackage = when {
+                hasDhizuku(context) -> DhizukuInstaller.ownerPackageName()
+
+                PackageUtil.isInstalled(context, DhizukuInstaller.DHIZUKU_PACKAGE_NAME) ->
+                    DhizukuInstaller.DHIZUKU_PACKAGE_NAME
+
+                else -> return null
+            }
+
+            return DhizukuInstaller.installerInfo.copy(
+                provider = runCatching {
+                    PackageUtil.getPackageLabel(context, providerPackage)
+                }.getOrNull()
+            )
+        }
+
+        /**
+         * Checks if the given package can be silently installed
+         * @param context [Context]
+         * @param packageName Package to silently install
+         */
+        fun canInstallSilently(context: Context, packageName: String, targetSdk: Int): Boolean {
+            return when (getCurrentInstaller(context)) {
+                Installer.SESSION -> {
+                    // Silent install cannot be done on initial install and below A12
+                    if (!PackageUtil.isInstalled(context, packageName) || !isSAndAbove) return false
+
+                    // We cannot do silent updates if we are not the update owner
+                    if (context.packageManager.getUpdateOwnerPackageNameCompat(packageName) !=
+                        BuildConfig.APPLICATION_ID
+                    ) {
+                        return false
+                    }
+
+                    // Ensure app being installed satisfies Android's requirement for targetSdk level
+                    when (Build.VERSION.SDK_INT) {
+                        Build.VERSION_CODES.BAKLAVA -> {
+                            targetSdk >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+                        }
+
+                        Build.VERSION_CODES.VANILLA_ICE_CREAM -> {
+                            targetSdk >= Build.VERSION_CODES.TIRAMISU
+                        }
+
+                        Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> targetSdk >= Build.VERSION_CODES.S
+
+                        Build.VERSION_CODES.TIRAMISU -> targetSdk >= Build.VERSION_CODES.R
+
+                        Build.VERSION_CODES.S -> targetSdk >= Build.VERSION_CODES.Q
+
+                        // Assumes releases after 16 keep allowing a targetSdk two behind
+                        else -> targetSdk >= Build.VERSION.SDK_INT - 2
+                    }
+                }
+
+                // Native installer requires user interaction
+                Installer.NATIVE -> false
+
+                Installer.ROOT -> hasRootAccess()
+
+                Installer.SERVICE -> hasAuroraService(context)
+
+                // We cannot check if AppManager has ability to auto-update
+                Installer.AM -> false
+
+                Installer.SHIZUKU ->
+                    isOAndAbove && hasShizukuOrSui(context) && hasShizukuPerm(context)
+
+                Installer.MICROG -> false
+
+                Installer.DHIZUKU -> {
+                    val available = hasDhizuku(context)
+                    val outdated = DhizukuInstaller.isOutdated(context)
+                    val permission = DhizukuInstaller.hasPermission(context)
+                    isOAndAbove && available && !outdated && permission
+                }
+            }
+        }
+
+        /**
+         * @param recheck Re-probe `su` if the cached shell isn't root, e.g. after root was
+         * granted in the root manager; libsu otherwise keeps the first shell for the process.
+         */
+        fun hasRootAccess(recheck: Boolean = false): Boolean {
+            if (recheck) Shell.getCachedShell()?.takeUnless { it.isRoot }?.close()
+            return Shell.getShell().isRoot
+        }
+
+        /**
+         * Records a Root/Shizuku install, which the system attributes to Play, as Aurora's.
+         * Keyed by first install time so a later reinstall by anything else no longer matches.
+         */
+        @Synchronized
+        fun recordPlayAttributedInstall(context: Context, packageName: String) {
+            val key = playAttributedKey(context, packageName) ?: return
+            val others = Preferences.getStringSet(context, PREFERENCE_PLAY_ATTRIBUTED_INSTALLS)
+                .filterNot { it.substringBeforeLast('/') == packageName }
+            Preferences.putStringSet(
+                context,
+                PREFERENCE_PLAY_ATTRIBUTED_INSTALLS,
+                (others + key).toSet()
+            )
+        }
+
+        fun isPlayAttributedInstall(context: Context, packageName: String): Boolean {
+            val key = playAttributedKey(context, packageName) ?: return false
+            return key in Preferences.getStringSet(context, PREFERENCE_PLAY_ATTRIBUTED_INSTALLS)
+        }
+
+        /**
+         * Records a Dhizuku install, which the system attributes to the app serving Dhizuku, as
+         * Aurora's. Keyed by that app too, so a later update by anything else no longer matches.
+         */
+        @Synchronized
+        fun recordDhizukuAttributedInstall(context: Context, packageName: String) {
+            val key = dhizukuAttributedKey(context, packageName) ?: return
+            val others = Preferences.getStringSet(context, PREFERENCE_DHIZUKU_ATTRIBUTED_INSTALLS)
+                .filterNot { it.substringBefore('/') == packageName }
+            Preferences.putStringSet(
+                context,
+                PREFERENCE_DHIZUKU_ATTRIBUTED_INSTALLS,
+                (others + key).toSet()
+            )
+        }
+
+        fun isDhizukuAttributedInstall(context: Context, packageName: String): Boolean {
+            val key = dhizukuAttributedKey(context, packageName) ?: return false
+            return key in Preferences.getStringSet(context, PREFERENCE_DHIZUKU_ATTRIBUTED_INSTALLS)
+        }
+
+        private fun dhizukuAttributedKey(context: Context, packageName: String): String? {
+            val installKey = playAttributedKey(context, packageName) ?: return null
+            val owner = context.packageManager.getUpdateOwnerPackageNameCompat(packageName)
+            return owner?.let { "$installKey/$it" }
+        }
+
+        private fun playAttributedKey(context: Context, packageName: String): String? = try {
+            "$packageName/${PackageUtil.getPackageInfo(context, packageName).firstInstallTime}"
+        } catch (_: Exception) {
+            null
+        }
+
+        fun hasAuroraService(context: Context): Boolean = try {
+            val packageInfo = PackageUtil.getPackageInfo(
+                context,
+                ServiceInstaller.PRIVILEGED_EXTENSION_PACKAGE_NAME
+            )
+            val version = PackageInfoCompat.getLongVersionCode(packageInfo)
+
+            packageInfo.applicationInfo!!.enabled && version >= 9
+        } catch (_: Exception) {
+            false
+        }
+
+        // TODO: Use microG's proposed API instead of relying on a hardcoded metadata flag that can be misleading (e.g. user can enable the installer from UI)
+        fun hasMicroGInstaller(context: Context): Boolean {
+            if (!PackageUtil.hasMicroGCompanion(context)) return false
+            return try {
+                val metadata = PackageUtil.getPackageInfo(
+                    context,
+                    PACKAGE_NAME_GMS,
+                    PackageManager.GET_META_DATA
+                ).applicationInfo?.metaData
+
+                metadata?.getBoolean("org.microg.gms.settings.vending_apps_install", false) ?: false
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        fun hasAppManager(context: Context): Boolean =
+            PackageUtil.isInstalled(context, AMInstaller.AM_PACKAGE_NAME) or
+                PackageUtil.isInstalled(context, AMInstaller.AM_DEBUG_PACKAGE_NAME)
+
+        /**
+         * Whether anything here can serve the Shizuku installer — the official app, any fork of
+         * it, or Sui. Answers "installed", not "running", so a server that is present but not
+         * started keeps the installer visible instead of the option quietly disappearing.
+         *
+         * A live binder counts on its own: forks with a stealth mode reinstall themselves under a
+         * random package name and leave a permission-less stub behind, so there may be no package
+         * left to find while the server keeps serving.
+         */
+        fun hasShizukuOrSui(context: Context): Boolean = isOAndAbove &&
+            (
+                Shizuku.pingBinder() ||
+                    ShizukuInstaller.getProviderPackage(context) != null ||
+                    Sui.isSui()
+                )
+
+        // Shizuku.checkSelfPermission() throws when the binder is not alive (Shizuku
+        // disabled/not running), so guard on pingBinder() and swallow any failure to let
+        // callers fall back gracefully instead of crashing.
+        /**
+         * Whether we hold the Shizuku permission, asking the platform as well as Shizuku itself:
+         * Shizuku's own answer is per-client state settled at attach time, and a server that
+         * grants without pushing the result back leaves it stale for the rest of the process.
+         *
+         * checkSelfPermission() throws when the binder is not alive, hence the pingBinder guard.
+         */
+        fun hasShizukuPerm(context: Context): Boolean = try {
+            Shizuku.pingBinder() &&
+                (
+                    Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED ||
+                        ContextCompat.checkSelfPermission(context, ShizukuProvider.PERMISSION) ==
+                        PackageManager.PERMISSION_GRANTED
+                    )
+        } catch (_: Exception) {
+            false
+        }
+
+        fun hasDhizuku(context: Context): Boolean = DhizukuInstaller.isAvailable(context)
+
+        fun uninstall(context: Context, packageName: String) {
+            val intent = Intent().apply {
+                data = Uri.fromParts("package", packageName, null)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (isPAndAbove) {
+                    action = Intent.ACTION_DELETE
+                } else {
+                    @Suppress("DEPRECATION")
+                    action = Intent.ACTION_UNINSTALL_PACKAGE
+                    putExtra(Intent.EXTRA_RETURN_RESULT, true)
+                }
+            }
+            context.startActivity(intent)
+        }
+    }
+
+    private val defaultInstaller: IInstaller
+        get() = sessionInstaller
+
+    fun getMicroGInstaller(): IInstaller = microGInstaller
+
+    /**
+     * Returns the installer for the user's chosen mode, transparently falling back to the
+     * default (session) installer when that mode is currently unavailable, e.g. the chosen
+     * Shizuku installer when Shizuku is disabled.
+     * @param notifyOnFallback Whether to inform the user via a toast when a fallback happens
+     */
+    fun getPreferredInstaller(notifyOnFallback: Boolean = false): IInstaller {
+        val selected = getCurrentInstaller(context)
+        val installer = when (selected) {
+            Installer.SESSION -> sessionInstaller
+
+            Installer.NATIVE -> nativeInstaller
+
+            Installer.ROOT -> if (hasRootAccess()) rootInstaller else defaultInstaller
+
+            Installer.SERVICE -> if (hasAuroraService(context)) {
+                serviceInstaller
+            } else {
+                defaultInstaller
+            }
+
+            Installer.AM -> if (hasAppManager(context)) amInstaller else defaultInstaller
+
+            Installer.SHIZUKU -> if (hasShizukuOrSui(context) && hasShizukuPerm(context)) {
+                shizukuInstaller
+            } else {
+                defaultInstaller
+            }
+
+            Installer.MICROG -> if (hasMicroGCompanion(context)) {
+                microGInstaller
+            } else {
+                defaultInstaller
+            }
+
+            Installer.DHIZUKU -> {
+                val available = hasDhizuku(context)
+                val outdated = DhizukuInstaller.isOutdated(context)
+                val permission = DhizukuInstaller.hasPermission(context)
+                if (available && !outdated && permission) dhizukuInstaller else defaultInstaller
+            }
+        }
+
+        if (selected != Installer.SESSION && installer === defaultInstaller) {
+            Log.i(TAG, "$selected installer unavailable, falling back to session installer")
+            if (notifyOnFallback) context.toast(R.string.installer_fallback_session)
+        }
+
+        return installer
+    }
+}
